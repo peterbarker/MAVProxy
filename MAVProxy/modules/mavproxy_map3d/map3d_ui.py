@@ -101,6 +101,7 @@ class Map3DFrame(wx.Frame):
         self.last_vehicle_pose = None
         self.vehicle_type = None
         self.kml_features = []
+        self.posts = None
         self.kml_refresh_due = None
         self.overlay_mesh_revision = -1
         self.fpv_enabled = False
@@ -244,6 +245,8 @@ class Map3DFrame(wx.Frame):
         self.elements.set_home(amsl_ref)
         self.elements.set_kml(self.kml_features, self.terrain.height_at,
                               refresh=False)
+        if self.posts is not None:
+            self.elements.set_posts(*self.posts, self.terrain.height_at)
         self.overlay_mesh_revision = self.terrain.mesh_revision
         self.schedule_kml_refresh()
         span = 4000.0
@@ -502,6 +505,12 @@ class Map3DFrame(wx.Frame):
                                       self.terrain.height_at, refresh=False)
                 self.schedule_kml_refresh()
             return
+        if kind == 'posts':
+            # may arrive before the scene exists, so keep it for init_scene
+            self.posts = (msg[1], msg[2])
+            if self.elements is not None:
+                self.elements.set_posts(msg[1], msg[2], self.terrain.height_at)
+            return
         if kind == 'origin':
             if self.terrain is None:
                 self.init_scene(msg[1], msg[2], msg[3])
@@ -530,6 +539,8 @@ class Map3DFrame(wx.Frame):
             self.elements.set_fence(msg[1], self.terrain.height_at)
         elif kind == 'rally':
             self.elements.set_rally(msg[1])
+        elif kind == 'proximity':
+            self.elements.set_proximity(msg[1], msg[2])
         elif kind == 'lookat':
             (_, lat, lon, amsl, dist) = msg
             if not self.fpv_enabled:
@@ -561,6 +572,7 @@ class Map3DFrame(wx.Frame):
             if self.terrain.mesh_revision != self.overlay_mesh_revision:
                 self.overlay_mesh_revision = self.terrain.mesh_revision
                 self.elements.refresh_fence(self.terrain.height_at)
+                self.elements.refresh_posts(self.terrain.height_at)
                 self.schedule_kml_refresh()
                 drained = True
             if terrain_changed:

@@ -3,6 +3,10 @@
 rendered natively with VTK. Shows the same elements as the 2D map (flight path,
 mission, fence, rally, vehicle) for both live telemetry and log review.
 
+It can also show DroneCAN proximity sensor scans (zones and point clouds),
+received directly from the CAN bus, and the posts seen by ArduPilot's simulated
+proximity sensors.
+
 Andrew Tridgell / CanberraUAV
 
 AP_FLAKE8_CLEAN
@@ -23,6 +27,7 @@ from MAVProxy.modules.mavproxy_map3d.map3d import (
     Map3D, MissionItem, MISSION_LABEL_SIZE, MISSION_LABEL_SIZES,
     MISSION_STYLES, TRAIL_LENGTH, RIBBON_WIDTH, missing_packages,
     missing_packages_message)
+from MAVProxy.modules.mavproxy_map3d import proximity
 
 # fence colours as the 2D map's PolyFence layer uses them (RGB)
 FENCE_INCLUSION_RGB = (0, 255, 0)
@@ -77,6 +82,10 @@ def make_settings():
         ('trailribbon', bool, False),
         mp_settings.MPSetting('ribbonwidth', float, RIBBON_WIDTH,
                               label='Ribbon width (m)', range=(0.1, 1000.0)),
+        ('dsdl', str, ''),
+        ('radardevice', str, 'mcast:0'),
+        ('postsfile', str, proximity.DEFAULT_POSTS_FILE),
+        mp_settings.MPSetting('postheight', float, 30.0, range=(1.0, 500.0)),
     ])
 
 
@@ -84,6 +93,11 @@ class Map3DModule(mp_module.MPModule):
     # the EKF origin's altitude, which a rally point may be measured from,
     # until the vehicle says where it is
     origin_amsl = None
+
+    # no posts and no radar until asked for; also what a module built
+    # without __init__ has
+    posts = None
+    radar = None
 
     def __init__(self, mpstate):
         # Do not register as a public "map*" module. ADS-B, AIS, KML and other
@@ -94,7 +108,9 @@ class Map3DModule(mp_module.MPModule):
         self.map3d_settings = make_settings()
         self.add_command('map3d', self.cmd_map3d,
                          "3D map control", ['<start|stop|follow|nofollow|center>',
-                                            'set (MAP3DSETTING)'])
+                                            'set (MAP3DSETTING)',
+                                            'posts <load|clear> (FILENAME)',
+                                            'radar <start|stop|status>'])
         self.add_completion_function('(MAP3DSETTING)',
                                      self.map3d_settings.completion)
         self.map = None
@@ -125,12 +141,17 @@ class Map3DModule(mp_module.MPModule):
         self.terrain_requested = set()
         self.terrain_running = False
         self.terrain_resolved = False
+        self.last_position = None
+        self.posts = None
+        self.radar = None
+        self.last_proximity_send = 0
+        self.proximity_shown = False
         self.start_map()
 
     # ------------------------------------------------------------------ command
     def cmd_map3d(self, args):
         if len(args) == 0:
-            print("usage: map3d <start|stop|follow|nofollow|center|set>")
+            print("usage: map3d <start|stop|follow|nofollow|center|set|posts|radar>")
             return
         cmd = args[0]
         if cmd == "start":
@@ -164,8 +185,90 @@ class Map3DModule(mp_module.MPModule):
                 # the path flown is only worked out while it is drawn
                 self.send_mission()
                 self.send_render_settings()
+            if self.posts is not None and self.map is not None:
+                self.map.set_posts(self.posts, self.map3d_settings.postheight)
+        elif cmd == "posts":
+            self.cmd_posts(args[1:])
+        elif cmd == "radar":
+            self.cmd_radar(args[1:])
         else:
             print("unknown map3d command: %s" % cmd)
+
+    def cmd_posts(self, args):
+        '''show the posts seen by ArduPilot's simulated proximity sensors'''
+        if len(args) == 0 or args[0] not in ('load', 'clear'):
+            print("usage: map3d posts <load|clear> (FILENAME)")
+            return
+        if args[0] == 'clear':
+            self.posts = []
+        else:
+            filename = args[1] if len(args) > 1 else self.map3d_settings.postsfile
+            try:
+                self.posts = proximity.load_posts(filename)
+            except OSError as ex:
+                print("map3d: failed to load posts: %s" % ex)
+                return
+            print("map3d: loaded %u posts" % len(self.posts))
+        if self.map is not None:
+            self.map.set_posts(self.posts, self.map3d_settings.postheight)
+
+    def cmd_radar(self, args):
+        '''show DroneCAN proximity sensor scans'''
+        if len(args) == 0 or args[0] not in ('start', 'stop', 'status'):
+            print("usage: map3d radar <start|stop|status> (DEVICE)")
+            return
+        if args[0] == 'status':
+            if self.radar is None:
+                print("map3d: radar not running")
+                return
+            (scans, clouds) = self.radar.latest()
+            print("map3d: radar on %s: %u sector scans, %u point clouds%s" % (
+                self.map3d_settings.radardevice, len(scans), len(clouds),
+                (" (error: %s)" % self.radar.error) if self.radar.error else ""))
+            return
+        self.stop_radar()
+        if args[0] == 'stop':
+            return
+        if len(args) > 1:
+            self.map3d_settings.radardevice = args[1]
+        try:
+            self.radar = proximity.Receiver(self.map3d_settings.radardevice,
+                                            self.map3d_settings.dsdl)
+        except Exception as ex:
+            print("map3d: failed to start radar: %s" % ex)
+            return
+        print("map3d: receiving proximity scans on %s" % self.map3d_settings.radardevice)
+
+    def stop_radar(self):
+        if self.radar is not None:
+            self.radar.close()
+            self.radar = None
+        if self.proximity_shown and self.map is not None:
+            self.map.set_proximity([], [])
+        self.proximity_shown = False
+
+    def update_proximity(self):
+        '''place the latest proximity scans in the world and send them to the map'''
+        now = time.time()
+        if now - self.last_proximity_send < 0.1:
+            return
+        self.last_proximity_send = now
+        zones = []
+        points = []
+        if self.last_position is not None:
+            pose = proximity.VehiclePose(*self.last_position, *self.last_attitude)
+            (scans, clouds) = self.radar.latest()
+            for scan in scans:
+                mounting = proximity.mounting_from_params(self.get_mav_param, scan.sensor_id)
+                for (poly, target) in proximity.zone_wedges(scan, mounting, pose):
+                    zones.append((poly, proximity.target_colour(target)))
+            for cloud in clouds:
+                mounting = proximity.mounting_from_params(self.get_mav_param, cloud.sensor_id)
+                for (pos, target) in proximity.cloud_points(cloud, mounting, pose):
+                    points.append((pos, proximity.target_colour(target)))
+        if zones or points or self.proximity_shown:
+            self.map.set_proximity(zones, points)
+            self.proximity_shown = bool(zones or points)
 
     def start_map(self):
         if self.map is not None and self.map.is_alive():
@@ -197,6 +300,9 @@ class Map3DModule(mp_module.MPModule):
         self.send_rally()
         self.send_cached_state()
         self.send_kml()
+        if self.posts is not None:
+            self.map.set_posts(self.posts, self.map3d_settings.postheight)
+        self.proximity_shown = False
 
     def send_render_settings(self):
         self.map.set_fpv_fov(self.map3d_settings.fpvfov)
@@ -278,6 +384,7 @@ class Map3DModule(mp_module.MPModule):
 
         if attitude is None:
             attitude = self.last_attitude
+        self.last_position = (lat, lon, alt)
         self.map.set_vehicle(lat, lon, alt, *attitude)
 
     def terrain_alt(self, lat, lon):
@@ -908,6 +1015,8 @@ class Map3DModule(mp_module.MPModule):
             self.send_mission()
         self.redraw_for_ground_heading()
         self.draw_flown_track()
+        if self.radar is not None:
+            self.update_proximity()
 
     def redraw_for_ground_heading(self, now=None):
         '''fly the mission again from the way the vehicle points now, if that
@@ -1018,6 +1127,7 @@ class Map3DModule(mp_module.MPModule):
                                        force=force)
 
     def unload(self):
+        self.stop_radar()
         self.stop_map()
 
 

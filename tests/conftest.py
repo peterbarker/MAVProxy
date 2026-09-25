@@ -113,6 +113,7 @@ def map3d_frame(monkeypatch):
         frame.saved_map_view = None
         frame.vehicle_type = None
         frame.kml_features = []
+        frame.posts = None
         frame.kml_refresh_due = None
         frame.overlay_mesh_revision = -1
         frame.mission_arrows = False

@@ -1,6 +1,7 @@
 '''
 VTK actors for the map elements drawn over the 3D terrain: flight path / trail,
-mission, fence, KML, rally points and the vehicle. All positions are converted
+mission, fence, KML, rally points, the vehicle, simulated posts and proximity
+sensor scans. All positions are converted
 to the same local ENU frame used by the terrain (origin lat0,lon0, up = AMSL *
 zexag).
 '''
@@ -29,6 +30,10 @@ MISSION_CIRCLE_SEGMENTS = 64
 # and how many pixels each should take up on the screen
 MISSION_ARROW_COUNT = 60
 MISSION_ARROW_PIXELS = 22.0
+POST_SEGMENTS = 12
+POST_COLOUR = (0.35, 0.35, 0.9)
+PROXIMITY_ZONE_OPACITY = 0.25
+PROXIMITY_POINT_SIZE = 7
 
 # FlightCoach/Flight Plotter, Artur Uzieblo: js/geometries/RibbonMesh.js.
 # Top and underside palettes in 15 degree pilot-roll bands, then the right
@@ -505,6 +510,105 @@ def _points(points_enu, colour, size):
     return actor
 
 
+def _coloured_points(points_enu, colours, size):
+    '''points with an RGB colour each'''
+    vpts = vtk.vtkPoints()
+    verts = vtk.vtkCellArray()
+    scalars = vtk.vtkUnsignedCharArray()
+    scalars.SetNumberOfComponents(3)
+    for i, (p, colour) in enumerate(zip(points_enu, colours)):
+        vpts.InsertNextPoint(*p)
+        verts.InsertNextCell(1, [i])
+        scalars.InsertNextTuple3(*[int(255 * c) for c in colour])
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(vpts)
+    poly.SetVerts(verts)
+    poly.GetPointData().SetScalars(scalars)
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(poly)
+    mapper.SetColorModeToDirectScalars()
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    actor.GetProperty().SetPointSize(size)
+    actor.GetProperty().SetRenderPointsAsSpheres(True)
+    actor.GetProperty().SetLighting(False)
+    return actor
+
+
+def _fans(fans_enu, opacity):
+    '''filled translucent fans, each ([apex, rim...], rgb), plus their
+    outlines drawn opaque'''
+    vpts = vtk.vtkPoints()
+    polys = vtk.vtkCellArray()
+    lines = vtk.vtkCellArray()
+    fill_colours = vtk.vtkUnsignedCharArray()
+    fill_colours.SetNumberOfComponents(3)
+    line_colours = vtk.vtkUnsignedCharArray()
+    line_colours.SetNumberOfComponents(3)
+    for points, colour in fans_enu:
+        if len(points) < 3:
+            continue
+        rgb = [int(255 * c) for c in colour]
+        base = vpts.GetNumberOfPoints()
+        for p in points:
+            vpts.InsertNextPoint(*p)
+        ids = list(range(base, base + len(points)))
+        polys.InsertNextCell(len(ids), ids)
+        fill_colours.InsertNextTuple3(*rgb)
+        lines.InsertNextCell(len(ids) + 1, ids + [base])
+        line_colours.InsertNextTuple3(*rgb)
+    fill = vtk.vtkPolyData()
+    fill.SetPoints(vpts)
+    fill.SetPolys(polys)
+    fill.GetCellData().SetScalars(fill_colours)
+    outline = vtk.vtkPolyData()
+    outline.SetPoints(vpts)
+    outline.SetLines(lines)
+    outline.GetCellData().SetScalars(line_colours)
+    actors = []
+    for poly, alpha in ((fill, opacity), (outline, 1.0)):
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputData(poly)
+        mapper.SetColorModeToDirectScalars()
+        mapper.SetScalarModeToUseCellData()
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetOpacity(alpha)
+        actor.GetProperty().SetLighting(False)
+        actors.append(actor)
+    return actors
+
+
+def _cylinders(cylinders_enu, colour):
+    '''vertical cylinders, each (e, n, bottom, top, radius), as one actor'''
+    vpts = vtk.vtkPoints()
+    polys = vtk.vtkCellArray()
+    for (e, n, bottom, top, radius) in cylinders_enu:
+        base = vpts.GetNumberOfPoints()
+        for i in range(POST_SEGMENTS):
+            a = 2 * math.pi * i / POST_SEGMENTS
+            x = e + radius * math.sin(a)
+            y = n + radius * math.cos(a)
+            vpts.InsertNextPoint(x, y, bottom)
+            vpts.InsertNextPoint(x, y, top)
+        for i in range(POST_SEGMENTS):
+            j = (i + 1) % POST_SEGMENTS
+            polys.InsertNextCell(4, [base + 2*i, base + 2*j, base + 2*j + 1, base + 2*i + 1])
+        polys.InsertNextCell(POST_SEGMENTS, [base + 2*i + 1 for i in range(POST_SEGMENTS)])
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(vpts)
+    poly.SetPolys(polys)
+    normals = vtk.vtkPolyDataNormals()
+    normals.SetInputData(poly)
+    normals.SetFeatureAngle(60.0)
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputConnection(normals.GetOutputPort())
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    actor.GetProperty().SetColor(*colour)
+    return actor
+
+
 class ElementManager:
     def __init__(self, renderer, lat0, lon0, zexag):
         self.ren = renderer
@@ -542,6 +646,9 @@ class ElementManager:
         self.mission_items = []
         self.mission_track = None
         self.mission_style = MISSION_STYLES[0]
+        self.posts = []
+        self.post_height = 0.0
+        self.posts_geometry = None
 
     def _enu(self, lat, lon, amsl):
         e, n, u = enu(lat, lon, amsl, self.lat0, self.lon0)
@@ -1034,6 +1141,46 @@ class ElementManager:
             self._replace('kml', [])
         elif refresh:
             self.refresh_kml()
+
+    def set_posts(self, posts, height, terrain_height=None):
+        '''posts: [(lat, lon, radius)], standing height metres above the terrain'''
+        self.posts = list(posts)
+        self.post_height = height
+        self.posts_geometry = None
+        if terrain_height is not None:
+            self.set_terrain_height(terrain_height)
+        self.refresh_posts()
+
+    def refresh_posts(self, terrain_height=None):
+        '''stand the posts on the currently loaded terrain'''
+        if terrain_height is not None:
+            self.set_terrain_height(terrain_height)
+        geometry = []
+        for (lat, lon, radius) in self.posts:
+            e, n, _ = enu(lat, lon, 0.0, self.lat0, self.lon0)
+            ground = None
+            if self.terrain_height is not None:
+                ground = self.terrain_height(lat, lon)
+            if ground is None:
+                ground = self.home_amsl * self.zexag
+            geometry.append((e, n, ground, ground + self.post_height * self.zexag, radius))
+        if geometry == self.posts_geometry:
+            return
+        self.posts_geometry = geometry
+        self._replace('posts', [_cylinders(geometry, POST_COLOUR)] if geometry else [])
+
+    def set_proximity(self, zones, points):
+        '''zones: [([(lat, lon, amsl), ...], rgb)] fans from the sensor;
+        points: [((lat, lon, amsl), rgb)]'''
+        actors = []
+        if zones:
+            fans = [([self._enu(*p) for p in poly], colour) for (poly, colour) in zones]
+            actors.extend(_fans(fans, PROXIMITY_ZONE_OPACITY))
+        if points:
+            actors.append(_coloured_points([self._enu(*p) for (p, _) in points],
+                                           [colour for (_, colour) in points],
+                                           PROXIMITY_POINT_SIZE))
+        self._replace('proximity', actors)
 
     def set_rally(self, pts):
         '''pts: list of (lat, lon, amsl, alt): the AMSL altitude a return to

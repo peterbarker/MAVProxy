@@ -163,6 +163,14 @@ class Map3D:
     def set_rally(self, pts):
         self._put(('rally', list(pts)))
 
+    def set_posts(self, posts, height):
+        '''posts: [(lat, lon, radius)] standing height metres above the terrain'''
+        self._put(('posts', list(posts), float(height)))
+
+    def set_proximity(self, zones, points):
+        '''zones: [([(lat, lon, amsl), ...], rgb)], points: [((lat, lon, amsl), rgb)]'''
+        self._put(('proximity', list(zones), list(points)))
+
     def set_follow(self, enable):
         self._put(('follow', bool(enable)))
 
