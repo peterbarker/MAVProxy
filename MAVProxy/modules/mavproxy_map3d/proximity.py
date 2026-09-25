@@ -41,6 +41,10 @@ ZONE_ARC_STEP_DEG = 4.0
 # data older than this is no longer shown
 STALE_TIME = 2.0
 
+# persistent point clouds keep one point per cell of this size (metres)
+PERSIST_CELL_SIZE = 0.5
+PERSIST_MAX_POINTS = 10000
+
 DEFAULT_POSTS_FILE = "/tmp/post-locations.scr"
 
 
@@ -142,10 +146,65 @@ class SectorScan:
 
 class PointCloud:
     '''a complete PointCloud scan: [(x, y, z, radial_velocity)]'''
+    count = 0
+
     def __init__(self, sensor_id, points):
         self.sensor_id = sensor_id
         self.points = points
         self.received = time.time()
+        # lets a consumer tell scans apart
+        PointCloud.count += 1
+        self.seq = PointCloud.count
+
+
+class PersistentCloud:
+    '''world-frame points accumulated over many scans, each fading out
+    over persist_time seconds.  Points are merged on a grid so that
+    repeatedly seeing the same thing doesn't grow the cloud'''
+    def __init__(self, cell_size=PERSIST_CELL_SIZE, max_points=PERSIST_MAX_POINTS):
+        self.cell_size = cell_size
+        self.max_points = max_points
+        self.origin = None
+        self.cells = {}
+
+    def _cell(self, lat, lon, amsl):
+        if self.origin is None:
+            self.origin = (lat, lon)
+        (lat0, lon0) = self.origin
+        north = math.radians(lat - lat0) * mp_util.radius_of_earth
+        east = math.radians(lon - lon0) * mp_util.radius_of_earth * math.cos(math.radians(lat0))
+        return (int(math.floor(north / self.cell_size)),
+                int(math.floor(east / self.cell_size)),
+                int(math.floor(amsl / self.cell_size)))
+
+    def add(self, points, now):
+        '''points: [((lat, lon, amsl), colour)] seen at time now'''
+        for (pos, colour) in points:
+            self.cells[self._cell(*pos)] = (pos, colour, now)
+        if len(self.cells) > self.max_points:
+            # drop the oldest
+            oldest = sorted(self.cells.items(), key=lambda kv: kv[1][2])
+            for (key, _) in oldest[:len(self.cells) - self.max_points]:
+                del self.cells[key]
+
+    def points(self, now, persist_time):
+        '''[((lat, lon, amsl), (r, g, b, alpha))], dropping expired points'''
+        ret = []
+        expired = []
+        for (key, (pos, colour, seen)) in self.cells.items():
+            age = now - seen
+            if age >= persist_time:
+                expired.append(key)
+                continue
+            alpha = 1.0 - max(0.0, age) / persist_time
+            ret.append((pos, tuple(colour[:3]) + (alpha,)))
+        for key in expired:
+            del self.cells[key]
+        return ret
+
+    def clear(self):
+        self.cells = {}
+        self.origin = None
 
 
 class PointCloudAssembler:

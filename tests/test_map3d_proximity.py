@@ -119,3 +119,26 @@ def test_velocity_target():
     assert proximity.velocity_target(-1) == proximity.TARGET_APPROACHING
     assert proximity.velocity_target(1) == proximity.TARGET_RECEDING
     assert proximity.velocity_target(0.1) == proximity.TARGET_STATIC
+
+
+def test_persistent_cloud():
+    cloud = proximity.PersistentCloud(cell_size=0.5, max_points=3)
+    red = (1.0, 0.0, 0.0)
+    a = (LAT, LON, AMSL)
+    b = mp_util.gps_offset(LAT, LON, 10, 0) + (AMSL,)
+    cloud.add([(a, red), (b, red)], now=100.0)
+    # seeing the same place again replaces the point rather than adding one
+    cloud.add([((LAT, LON, AMSL + 0.1), red)], now=104.0)
+    points = cloud.points(now=105.0, persist_time=10.0)
+    assert len(points) == 2
+    alphas = sorted(colour[3] for (_, colour) in points)
+    assert abs(alphas[0] - 0.5) < 1e-6    # b, seen 5s ago
+    assert abs(alphas[1] - 0.9) < 1e-6    # a, refreshed 1s ago
+    # expired points are dropped
+    points = cloud.points(now=111.0, persist_time=10.0)
+    assert len(points) == 1
+    # the oldest points go first when the cloud is full
+    for i in range(4):
+        cloud.add([(mp_util.gps_offset(LAT, LON, 0, 5 * (i + 1)) + (AMSL,), red)], now=120.0 + i)
+    assert len(cloud.cells) == 3
+    assert all(seen >= 121.0 for (_, _, seen) in cloud.cells.values())

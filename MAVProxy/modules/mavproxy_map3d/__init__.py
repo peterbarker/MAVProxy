@@ -84,6 +84,7 @@ def make_settings():
                               label='Ribbon width (m)', range=(0.1, 1000.0)),
         ('dsdl', str, ''),
         ('radardevice', str, 'mcast:0'),
+        mp_settings.MPSetting('radarpersist', float, 0.0, range=(0.0, 600.0)),
         ('postsfile', str, proximity.DEFAULT_POSTS_FILE),
         mp_settings.MPSetting('postheight', float, 30.0, range=(1.0, 500.0)),
     ])
@@ -146,6 +147,8 @@ class Map3DModule(mp_module.MPModule):
         self.radar = None
         self.last_proximity_send = 0
         self.proximity_shown = False
+        self.persistent_cloud = proximity.PersistentCloud()
+        self.cloud_seq = {}
         self.start_map()
 
     # ------------------------------------------------------------------ command
@@ -246,6 +249,8 @@ class Map3DModule(mp_module.MPModule):
         if self.proximity_shown and self.map is not None:
             self.map.set_proximity([], [])
         self.proximity_shown = False
+        self.persistent_cloud.clear()
+        self.cloud_seq = {}
 
     def update_proximity(self):
         '''place the latest proximity scans in the world and send them to the map'''
@@ -262,10 +267,23 @@ class Map3DModule(mp_module.MPModule):
                 mounting = proximity.mounting_from_params(self.get_mav_param, scan.sensor_id)
                 for (poly, target) in proximity.zone_wedges(scan, mounting, pose):
                     zones.append((poly, proximity.target_colour(target)))
+            persist = self.map3d_settings.radarpersist
             for cloud in clouds:
+                if persist > 0 and self.cloud_seq.get(cloud.sensor_id) == cloud.seq:
+                    # already in the persistent cloud
+                    continue
+                self.cloud_seq[cloud.sensor_id] = cloud.seq
                 mounting = proximity.mounting_from_params(self.get_mav_param, cloud.sensor_id)
-                for (pos, target) in proximity.cloud_points(cloud, mounting, pose):
-                    points.append((pos, proximity.target_colour(target)))
+                seen = [(pos, proximity.target_colour(target))
+                        for (pos, target) in proximity.cloud_points(cloud, mounting, pose)]
+                if persist > 0:
+                    self.persistent_cloud.add(seen, now)
+                else:
+                    points.extend(seen)
+            if persist > 0:
+                points = self.persistent_cloud.points(now, persist)
+            else:
+                self.persistent_cloud.clear()
         if zones or points or self.proximity_shown:
             self.map.set_proximity(zones, points)
             self.proximity_shown = bool(zones or points)

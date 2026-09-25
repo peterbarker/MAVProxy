@@ -511,15 +511,16 @@ def _points(points_enu, colour, size):
 
 
 def _coloured_points(points_enu, colours, size):
-    '''points with an RGB colour each'''
+    '''points with an RGB or RGBA colour each'''
     vpts = vtk.vtkPoints()
     verts = vtk.vtkCellArray()
     scalars = vtk.vtkUnsignedCharArray()
-    scalars.SetNumberOfComponents(3)
+    scalars.SetNumberOfComponents(4)
     for i, (p, colour) in enumerate(zip(points_enu, colours)):
         vpts.InsertNextPoint(*p)
         verts.InsertNextCell(1, [i])
-        scalars.InsertNextTuple3(*[int(255 * c) for c in colour])
+        alpha = colour[3] if len(colour) > 3 else 1.0
+        scalars.InsertNextTuple4(*[int(255 * c) for c in colour[:3]], int(255 * alpha))
     poly = vtk.vtkPolyData()
     poly.SetPoints(vpts)
     poly.SetVerts(verts)
@@ -1171,7 +1172,7 @@ class ElementManager:
 
     def set_proximity(self, zones, points):
         '''zones: [([(lat, lon, amsl), ...], rgb)] fans from the sensor;
-        points: [((lat, lon, amsl), rgb)]'''
+        points: [((lat, lon, amsl), rgb or rgba)]'''
         actors = []
         if zones:
             fans = [([self._enu(*p) for p in poly], colour) for (poly, colour) in zones]
