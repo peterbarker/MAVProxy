@@ -56,6 +56,10 @@ class ConsoleModule(mp_module.MPModule):
         self.speed = 0
         self.max_link_num = 0
         self.last_sys_status_health = 0
+        # (sysid, compid) -> time NAV_CONTROLLER_OUTPUT_V2 was last
+        # received; while it keeps arriving NAV_CONTROLLER_OUTPUT is ignored
+        self.nav_v2_last_received = {}
+        self.nav_setpoint_row_shown = False
         self.last_sys_status_errors_announce = 0
         self.last_ekf_status_report = {}  # (sysid, compid) -> time EKF_STATUS_REPORT was last received
         self.user_added = {}
@@ -766,6 +770,15 @@ class ConsoleModule(mp_module.MPModule):
                 self.console.set_status('ETR', 'ETR %u:%02u' % (time_remaining/60, time_remaining%60))
 
     def handle_nav_controller_output(self, msg):
+            last_v2 = self.nav_v2_last_received.get((msg.get_srcSystem(), msg.get_srcComponent()), None)
+            if last_v2 is not None and time.time() - last_v2 < 5:
+                # NAV_CONTROLLER_OUTPUT_V2 from this vehicle supersedes it
+                return
+            if self.nav_setpoint_row_shown:
+                # the primary vehicle changed to one which does not send V2
+                for name in 'NavHdg', 'NavCrs', 'NavAlt', 'NavSpd', 'XTrack':
+                    self.console.set_status(name, '', row=4)
+                self.nav_setpoint_row_shown = False
             self.console.set_status('WPDist', 'Distance %s' % self.dist_string(msg.wp_dist))
             self.console.set_status('WPBearing', 'Bearing %u' % msg.target_bearing)
             if msg.alt_error > 0:
@@ -782,6 +795,83 @@ class ConsoleModule(mp_module.MPModule):
                 alt_error = "%s%s" % (self.height_string(msg.alt_error), alt_error_sign)
             self.console.set_status('AltError', 'AltError %s' % alt_error)
             self.console.set_status('AspdError', 'AspdError %s%s' % (self.speed_string(msg.aspd_error*0.01), aspd_error_sign))
+
+    @staticmethod
+    def nav_v2_angle(value):
+        '''a NAV_CONTROLLER_OUTPUT_V2 angle, or "--" if it is NaN (not
+        controlled) or out of range'''
+        if math.isnan(value) or not 0 <= value < 360:
+            return '--'
+        return '%3u' % int(value)
+
+    def handle_nav_controller_output_v2(self, msg):
+            '''NAV_CONTROLLER_OUTPUT_V2: NaN means not controlled, shown as "--"'''
+            self.nav_v2_last_received[(msg.get_srcSystem(), msg.get_srcComponent())] = time.time()
+            m = mavutil.mavlink
+
+            if math.isnan(msg.target_distance):
+                self.console.set_status('WPDist', 'Distance ---')
+            else:
+                self.console.set_status('WPDist', 'Distance %s' % self.dist_string(msg.target_distance))
+            self.console.set_status('WPBearing', 'Bearing %s' % self.nav_v2_angle(msg.target_bearing).strip())
+
+            if math.isnan(msg.altitude_error):
+                alt_error = '--'
+            else:
+                alt_error = "%s%s" % (self.height_string(msg.altitude_error), "(L)" if msg.altitude_error > 0 else "(H)")
+            self.console.set_status('AltError', 'AltError %s' % alt_error)
+
+            # AspdError shows an airspeed error only; speed_error is NaN
+            # with speed set if the vehicle does not know its airspeed
+            airspeed_types = (m.NAV_CONTROLLER_SPEED_TYPE_EQUIVALENT_AIRSPEED,
+                              m.NAV_CONTROLLER_SPEED_TYPE_TRUE_AIRSPEED)
+            if math.isnan(msg.desired_speed) or msg.speed_type not in airspeed_types:
+                aspd_error = '--'
+            elif math.isnan(msg.speed_error):
+                aspd_error = 'NaN'
+            else:
+                aspd_error = "%s%s" % (self.speed_string(msg.speed_error), "(L)" if msg.speed_error > 0 else "(H)")
+            self.console.set_status('AspdError', 'AspdError %s' % aspd_error)
+
+            self.nav_setpoint_row_shown = True
+            self.console.set_status('NavHdg', 'NavHdg %s' % self.nav_v2_angle(msg.desired_heading), row=4)
+            self.console.set_status('NavCrs', 'NavCrs %s' % self.nav_v2_angle(msg.desired_course), row=4)
+
+            text = '--'
+            if math.isnan(msg.desired_altitude):
+                pass
+            elif msg.altitude_frame == m.MAV_FRAME_GLOBAL_TERRAIN_ALT:
+                text = '%s AGL' % self.height_string(msg.desired_altitude)
+            elif msg.altitude_frame == m.MAV_FRAME_GLOBAL:
+                # altitude is AMSL; show it relative to home, as Alt is
+                gpi = self.master.messages.get('GLOBAL_POSITION_INT', None)
+                if gpi is not None:
+                    home_amsl = (gpi.alt - gpi.relative_alt) * 1.0e-3
+                    text = self.height_string(msg.desired_altitude - home_amsl)
+            self.console.set_status('NavAlt', 'NavAlt %s' % text, row=4)
+
+            text = '--'
+            if not math.isnan(msg.desired_speed):
+                speed_types = {
+                    m.NAV_CONTROLLER_SPEED_TYPE_EQUIVALENT_AIRSPEED: 'EAS',
+                    m.NAV_CONTROLLER_SPEED_TYPE_TRUE_AIRSPEED: 'TAS',
+                    m.NAV_CONTROLLER_SPEED_TYPE_GROUNDSPEED: 'GS',
+                    m.NAV_CONTROLLER_SPEED_TYPE_SPEED_THROUGH_WATER: 'STW',
+                }
+                text = self.speed_string(abs(msg.desired_speed))
+                if msg.desired_speed < 0:
+                    text += ' rev'
+                text += ' ' + speed_types.get(msg.speed_type, '?')
+                if math.isnan(msg.speed_error):
+                    text += ' (err NaN)'
+                else:
+                    text += ' (err %s)' % self.speed_string(msg.speed_error)
+            self.console.set_status('NavSpd', 'NavSpd %s' % text, row=4)
+
+            text = '--'
+            if not math.isnan(msg.xtrack_error):
+                text = '%s%s' % (self.dist_string(abs(msg.xtrack_error)), ' R' if msg.xtrack_error > 0 else ' L')
+            self.console.set_status('XTrack', 'XTrack %s' % text, row=4)
 
     def handle_param_value(self, msg):
             rec, tot = self.module('param').param_status()
@@ -964,6 +1054,9 @@ class ConsoleModule(mp_module.MPModule):
 
         elif type == 'NAV_CONTROLLER_OUTPUT':
             self.handle_nav_controller_output(msg)
+
+        elif type == 'NAV_CONTROLLER_OUTPUT_V2':
+            self.handle_nav_controller_output_v2(msg)
 
         elif type == 'PARAM_VALUE':
             self.handle_param_value(msg)
