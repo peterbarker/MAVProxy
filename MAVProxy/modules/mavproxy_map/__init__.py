@@ -16,7 +16,7 @@ from MAVProxy.modules.lib import mp_settings
 from MAVProxy.modules.lib import mp_module
 from MAVProxy.modules.mavproxy_misseditor import get_mission_for_map
 from MAVProxy.modules.lib.mp_menu import *
-from MAVProxy.modules.mavproxy_mode import orbit_arg_spec
+from MAVProxy.modules.mavproxy_mode import land_here_arg_spec, orbit_arg_spec
 from pymavlink import mavutil
 from PIL import ImageColor
 
@@ -131,6 +131,14 @@ class MapModule(mp_module.MPModule):
                 'Orbit', orbit_arg_spec,
                 ctx={
                     'guidedalt': self.mpstate.settings.guidedalt,
+                    'flytoframe': self.settings.flytoframe,
+                })
+        ))
+        self.add_menu(MPMenuItem(
+            'Land Here', 'Land Here', '# landhere ',
+            handler=MPMenuCallMultiTextDropdownDialog.from_arg_spec(
+                'Land Here', land_here_arg_spec,
+                ctx={
                     'flytoframe': self.settings.flytoframe,
                 })
         ))
