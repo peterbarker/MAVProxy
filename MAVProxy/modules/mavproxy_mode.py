@@ -99,6 +99,27 @@ orbit_arg_spec = collections.OrderedDict([
     ('lng', dict(type=float, synonyms=['longitude', 'lon'], help='orbit centre longitude')),
 ])
 
+# arguments of the "landhere" command, and of the map "Land Here" popup; see
+# orbit_arg_spec
+land_here_arg_spec = collections.OrderedDict([
+    ('alt', dict(type=float_or_default, synonyms=['altitude'],
+                 help="altitude to fly to the location at, 'default' for the vehicle default",
+                 label='Transit altitude', default='Default')),
+    ('landalt', dict(type=float_or_default,
+                     help="altitude of the landing surface, 'default' for on the ground")),
+    ('speed', dict(type=float_or_default,
+                   help="speed to fly to the location at in m/s, 'default' for the vehicle default")),
+    ('yaw', dict(type=float_or_default,
+                 help="heading to land with in degrees, 'default' for the vehicle default")),
+    ('frame', dict(type=str, options=altitude_frames,
+                   help='altitude frame, for both altitudes',
+                   label='Frame', default=lambda ctx: ctx['flytoframe'])),
+    ('loc', dict(type=str,
+                 help='landing location as LAT,LNG or LAT,LNG,ALT (ALT as for alt=); defaults to the map click position')),
+    ('lat', dict(type=float, synonyms=['latitude'], help='landing latitude')),
+    ('lng', dict(type=float, synonyms=['longitude', 'lon'], help='landing longitude')),
+])
+
 
 class ModeModule(mp_module.MPModule):
     def __init__(self, mpstate):
@@ -108,6 +129,7 @@ class ModeModule(mp_module.MPModule):
         ])
         self.add_command('guided', self.cmd_guided, "fly to a clicked location on map")
         self.add_command('orbit', self.cmd_orbit, "orbit around a clicked location on map")
+        self.add_command('landhere', self.cmd_landhere, "land vertically at a clicked location on map")
         self.add_command('confirm', self.cmd_confirm, "confirm a command")
         self.add_completion_function('(MODE)', self.complete_available_modes)
         # state for surfacing an orbit's COMMAND_ACK rejection prominently
@@ -350,6 +372,51 @@ class ModeModule(mp_module.MPModule):
         self.orbit_ack_target = (self.settings.target_system,
                                  self.settings.target_component)
         self.orbit_ack_time = time.time()
+
+    def cmd_landhere_usage(self):
+        '''print usage for the landhere command'''
+        print("Usage: landhere [alt=ALTITUDE] [landalt=ALTITUDE] [speed=SPEED] [yaw=YAW] [frame=%s]" %
+              '|'.join(altitude_frames))
+        print("                [loc=LAT,LNG | lat=LAT lng=LNG]")
+        for line in self.format_key_value_help(land_here_arg_spec):
+            print(line)
+
+    def cmd_landhere(self, args):
+        '''send MAV_CMD_DO_VTOL_LAND to fly to the clicked location and land there'''
+        values = {}
+        if not self.parse_key_value_spec(args, land_here_arg_spec, values):
+            self.cmd_landhere_usage()
+            return
+        latlon = self.location_from_args(values)
+        if latlon is None:
+            return
+        frame = self.frame_from_args(values)
+        if frame is None:
+            return
+
+        # NaN is "use the vehicle default" for all of these
+        nan = float('NaN')
+        transit_alt = self.height_convert_from_units(values.get('alt', nan))
+        land_alt = self.height_convert_from_units(values.get('landalt', nan))
+
+        print("Land at %s transit alt %.1f landing alt %.1f frame %u" %
+              (str(latlon), transit_alt, land_alt, frame))
+
+        self.master.mav.command_int_send(
+            self.settings.target_system,
+            self.settings.target_component,
+            frame,
+            mp_util.MAV_CMD_DO_VTOL_LAND,
+            0,  # current
+            0,  # autocontinue
+            values.get('speed', nan),  # p1 - speed
+            nan,  # p2 - reserved
+            transit_alt,  # p3 - altitude to fly to the location at
+            values.get('yaw', nan),  # p4 - yaw
+            int(latlon[0]*1.0e7),
+            int(latlon[1]*1.0e7),
+            land_alt
+        )
 
     def handle_orbit_command_ack(self, m):
         '''surface an orbit rejection prominently; the generic COMMAND_ACK

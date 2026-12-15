@@ -14,11 +14,13 @@ import re
 from math import cos, sin, tan, atan2, sqrt, radians, degrees, pi, log, fmod
 
 # MAVLink commands newer than some pymavlink releases know about -- 2.4.49
-# has neither of the first two, and DO_RETURN_PATH_START arrived in 2.4.43
-# -- so they are named here rather than looked up in the dialect
+# has neither of the first two, DO_RETURN_PATH_START arrived in 2.4.43 and
+# DO_VTOL_LAND is not in any release yet -- so they are named here rather
+# than looked up in the dialect
 MAV_CMD_DO_ORBIT = 34
 MAV_CMD_NAV_ARC_WAYPOINT = 36
 MAV_CMD_DO_RETURN_PATH_START = 188
+MAV_CMD_DO_VTOL_LAND = 225
 
 # Some platforms (CYGWIN and others) many not have the wx library
 # use imp to see if wx is on the path
