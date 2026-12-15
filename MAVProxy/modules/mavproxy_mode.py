@@ -35,19 +35,19 @@ orbit_yaw_behaviours = collections.OrderedDict([
     ("Unchanged", getattr(mavutil.mavlink, 'ORBIT_YAW_BEHAVIOUR_UNCHANGED', 5)),
 ])
 
-# orbit altitude-frame names mapped to their MAVLink frame (matching
+# altitude-frame names mapped to their MAVLink frame (matching
 # MPModule.flyto_frame); the non-_INT constants are correct for COMMAND_INT
-orbit_frame_map = collections.OrderedDict([
+altitude_frame_map = collections.OrderedDict([
     ('AboveHome', mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT),
     ('AGL', mavutil.mavlink.MAV_FRAME_GLOBAL_TERRAIN_ALT),
     ('AMSL', mavutil.mavlink.MAV_FRAME_GLOBAL),
 ])
-orbit_frames = list(orbit_frame_map.keys())
+altitude_frames = list(altitude_frame_map.keys())
 
 
-def orbit_velocity(value):
-    '''convert a DO_ORBIT tangential velocity argument to m/s; an empty
-    string or 'default' means "use the vehicle default" (NaN).  Raises
+def float_or_default(value):
+    '''convert a numeric argument to a float; an empty string or
+    'default' means "use the vehicle default" (NaN).  Raises
     ValueError for anything else which is not a number.'''
     if value.lower() in ('', 'default'):
         return float('nan')
@@ -80,7 +80,7 @@ orbit_arg_spec = collections.OrderedDict([
     ('alt', dict(type=float, synonyms=['altitude'],
                  help='orbit altitude',
                  label='Altitude', default=lambda ctx: ctx['guidedalt'])),
-    ('velocity', dict(type=orbit_velocity,
+    ('velocity', dict(type=float_or_default,
                       help="tangential velocity in m/s, 'default' for the vehicle default",
                       label='Velocity (m/s)', default='Default')),
     ('orbits', dict(type=float,
@@ -90,7 +90,7 @@ orbit_arg_spec = collections.OrderedDict([
                  help='one of %s or an ORBIT_YAW_BEHAVIOUR enumeration value' %
                       '|'.join(orbit_yaw_behaviours.keys()),
                  label='Yaw Behaviour', default='Default')),
-    ('frame', dict(type=str, options=orbit_frames,
+    ('frame', dict(type=str, options=altitude_frames,
                    help='altitude frame',
                    label='Frame', default=lambda ctx: ctx['flytoframe'])),
     ('loc', dict(type=str,
@@ -239,10 +239,60 @@ class ModeModule(mp_module.MPModule):
             altitude
         )
 
+    def location_from_args(self, values):
+        '''return the (lat, lng) given by the loc or lat and lng arguments of
+        a command, or the map click position if there are none.  An altitude
+        in loc is stored as the alt argument unless that was also given.
+        Prints an error and returns None if there is no valid location.'''
+        if 'loc' in values:
+            if 'lat' in values or 'lng' in values:
+                print("specify either loc= or lat=/lng=, not both")
+                return None
+            parts = values['loc'].split(',')
+            try:
+                if len(parts) not in (2, 3):
+                    raise ValueError
+                latlon = (float(parts[0]), float(parts[1]))
+                if len(parts) == 3 and 'alt' not in values:
+                    values['alt'] = float(parts[2])
+            except ValueError:
+                print("loc must be LAT,LNG or LAT,LNG,ALT")
+                return None
+        elif 'lat' in values or 'lng' in values:
+            if 'lat' not in values or 'lng' not in values:
+                print("both lat and lng are required")
+                return None
+            latlon = (values['lat'], values['lng'])
+        else:
+            latlon = self.mpstate.click_location
+            if latlon is None:
+                print("No map click position available")
+                return None
+
+        # reject a non-finite or out-of-range location before it reaches the
+        # degE7 integer conversion (which would raise) or the vehicle
+        if (not math.isfinite(latlon[0]) or not math.isfinite(latlon[1]) or
+                abs(latlon[0]) > 90 or abs(latlon[1]) > 180):
+            print("location out of range: %s" % (str(latlon),))
+            return None
+        return latlon
+
+    def frame_from_args(self, values):
+        '''return the MAVLink frame for the frame argument of a command, or
+        for the flytoframe setting if it was not given.  Unlike a bare
+        "guided", this does not change the setting.  Prints an error and
+        returns None if the frame is not known.'''
+        if 'frame' not in values:
+            return self.flyto_frame()
+        if values['frame'] not in altitude_frame_map:
+            print("frame must be one of %s" % '|'.join(altitude_frames))
+            return None
+        return altitude_frame_map[values['frame']]
+
     def cmd_orbit_usage(self):
         '''print usage for the orbit command'''
         print("Usage: orbit radius=RADIUS [alt=ALTITUDE] [velocity=VELOCITY] "
-              "[orbits=ORBITS] [yaw=YAW] [frame=%s]" % '|'.join(orbit_frames))
+              "[orbits=ORBITS] [yaw=YAW] [frame=%s]" % '|'.join(altitude_frames))
         print("            [loc=LAT,LNG | lat=LAT lng=LNG]")
         print("the vehicle must be switched to GUIDED mode before it will orbit")
         for line in self.format_key_value_help(orbit_arg_spec):
@@ -255,48 +305,12 @@ class ModeModule(mp_module.MPModule):
             self.cmd_orbit_usage()
             return
 
-        # work out the orbit centre: an explicit location if given, else the map click
-        if 'loc' in values:
-            if 'lat' in values or 'lng' in values:
-                print("specify either loc= or lat=/lng=, not both")
-                return
-            parts = values['loc'].split(',')
-            try:
-                if len(parts) not in (2, 3):
-                    raise ValueError
-                latlon = (float(parts[0]), float(parts[1]))
-                if len(parts) == 3 and 'alt' not in values:
-                    values['alt'] = float(parts[2])
-            except ValueError:
-                print("loc must be LAT,LNG or LAT,LNG,ALT")
-                return
-        elif 'lat' in values or 'lng' in values:
-            if 'lat' not in values or 'lng' not in values:
-                print("both lat and lng are required")
-                return
-            latlon = (values['lat'], values['lng'])
-        else:
-            latlon = self.mpstate.click_location
-            if latlon is None:
-                print("No map click position available")
-                return
-
-        # reject a non-finite or out-of-range centre before it reaches the
-        # degE7 integer conversion (which would raise) or the vehicle
-        if (not math.isfinite(latlon[0]) or not math.isfinite(latlon[1]) or
-                abs(latlon[0]) > 90 or abs(latlon[1]) > 180):
-            print("orbit centre out of range: %s" % (str(latlon),))
+        latlon = self.location_from_args(values)
+        if latlon is None:
             return
-
-        # resolve the frame for this orbit only; unlike a bare "guided", an
-        # explicit frame= must not rewrite the shared flytoframe setting
-        if 'frame' in values:
-            if values['frame'] not in orbit_frame_map:
-                print("frame must be one of %s" % '|'.join(orbit_frames))
-                return
-            frame = orbit_frame_map[values['frame']]
-        else:
-            frame = self.flyto_frame()
+        frame = self.frame_from_args(values)
+        if frame is None:
+            return
 
         radius = values['radius']
         if 'alt' in values:
